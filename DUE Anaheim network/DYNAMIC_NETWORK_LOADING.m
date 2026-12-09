@@ -1,294 +1,279 @@
-function delay=DYNAMIC_NETWORK_LOADING(pathDepartures, nt, dt, processedDataFile)
-% nt is the number of time steps (must be >= number of time steps in the
-% departure rate data
-% dt is the time step in second
-
-% Notes and assumptions:
-% - Link free flow time and kinematic wave travel time are multiples
-% of dt (if not in data, then modified before simulating)
-% - Sources and sinks represented at OD nodes by means of virtual link
-% - All units in SI i.e. metres, seconds and vehicles
+function [delay, out] = DYNAMIC_NETWORK_LOADING(pathDepartures, nt, dt, processedDataFile, verbose)
+% Dynamic network loading, corrected version.
 %
-% DOCUMENTATION AND CITE AS: 
+% Drop-in replacement for DYNAMIC_NETWORK_LOADING.m of the DTA package: same inputs, same first output,
+% so MAIN.m and DUE_solver.m need no change. Based on the original by Gabriel Eve and Ke Han (2018):
 %        Han,K., Eve,G., Friesz,T.L. (2019) Computing Dynamic User Equilibria on
 %        Large-Scale Networks with Software Implementation. Networks and Spatial
 %        Economics, https://doi.org/10.1007/s11067-018-9433-y
 %
-% *****************************************
-% Developed by Gabriel Eve and Ke Han, 2018
-% *****************************************
+%   pathDepartures   [paths x steps] path departure rates [veh/s]
+%   nt               number of time steps to simulate (at least the steps of pathDepartures)
+%   dt               time step [s]
+%   processedDataFile  *_pp.mat written by CREATE_NETWORK_PROPERTIES.m
+%   verbose          (optional, default true) print progress as the original does
+%   delay            [paths x nt] path travel time of a vehicle departing at the start of each step [s]
+%   out              (optional) link, source and sink counts and flows as in the original, and
+%                    out.arrived [paths x nt]: the trip is over before the end of the simulation
+%
+% The model is the paper's: equations (3.15)-(3.23) with the package's signal shares. The original
+% evaluates them once at the start of a time step and uses the result for the whole step. With long
+% steps that moves vehicles that are not there, sends vehicles to other destinations and can put more
+% vehicles on a link than fit. Corrected (line numbers of the original file in the Nguyen and Braess
+% folders of the package; one less in the Sioux Falls, Anaheim and Chicago Sketch folders):
+%
+%  (1) EARLY RELEASE, lines 101-105 and 119-122. "Some vehicles are waiting" released a whole step of
+%      vehicles at capacity, also if fewer were there.
+%      Now only vehicles that have reached the end of the link by the end of the step can leave.
+%  (2) ROUTE SHARES, lines 140-161 and 171-176. All vehicles leaving in a step got the route shares of
+%      the one group that was at the front when the step started.
+%      Now the groups leave one after the other in the order they entered, each under the same
+%      junction rule as before with its own shares, and every vehicle stays on its path.
+%  (3) OVERFILLING, lines 112-115. "Some room is left" let in a whole step of vehicles at capacity.
+%      Now a link takes in what fits by the end of the step.
+%  (4) READING TRAVEL TIMES, lines 210-257. The time on every link was rounded to whole steps, and
+%      vehicles stuck at the end of the simulation were given times that are too short.
+%      Now times are interpolated between steps (equations 3.13-3.14). A trip that is not over by the
+%      end gets the earliest time it can still make.
+%
+% (1) and (3) are the sending and receiving flows of the link transmission model, which the paper names
+% as the discrete form of its equations (section 3.3). With smaller time steps this version converges
+% to the solution of the equations; see CORRECTIONS.md at the top of this repository.
 
+if nargin < 5, verbose = true; end
+progress = verbose && exist('dispstat', 'file') == 2;   % the network folders carry dispstat.m
 
 %% DATA INPUT
-load(processedDataFile)
-fprintf('Processed data loaded from:      %s\n', processedDataFile)
-
+% the network is kept between calls: the DUE solver loads the same one in every iteration
+persistent cacheKey N
+d = dir(processedDataFile);
+key = sprintf('%s|%d|%.9f', processedDataFile, d.bytes, d.datenum);
+if ~strcmp(key, cacheKey)
+    N = prepare(load(processedDataFile));
+    cacheKey = key;
+end
+link = N.link; source = N.source; sink = N.sink; path = N.path;
+if verbose, fprintf('Processed data loaded from:      %s\n', processedDataFile), end
 
 %% INITIALIZING VARIABLES
-
-% issue warning if any free flow times < time step
 if any(link.FFT < dt)
-    warning('dt > the minimum link free-flow time\ndt = %1.5f, fft_min = %1.5f', dt, min(link.FFT))
+    if verbose, warning('dt > the minimum link free-flow time\ndt = %1.5f, fft_min = %1.5f', dt, min(link.FFT)), end
 end
-
-% modify array size of pathDepartures to be consistent with nt
-nt_departures = size(pathDepartures,2);  % num of time steps in path departure rates
+nt_departures = size(pathDepartures,2);
 if nt < nt_departures
-    nt = nt_departures;            % minimum number of time steps determined by path departure rate data
+    nt = nt_departures;
 elseif nt > nt_departures
-    pathDepartures(1,nt) = 0;      % pad pathDepartures with zeros to be consistent with nt
+    pathDepartures(1,nt) = 0;
 end
 
-% round free flow times to multiples of dt and update link lengths accordingly
-link.FFT_mod = round(link.FFT / dt) * dt;       % [s] modified free flow time
-link.FFT_mod(link.FFT_mod == 0) = dt;           % if free flow time rounded to 0, impose minimum of dt
-link.length_mod = link.FFT_mod .* link.length ./ link.FFT;  % [m] modified length of link
-N_jam = 4 * link.capacity .* link.FFT_mod;      % (used later in loop)
-link.jamDensity = N_jam ./ link.length_mod;     % [veh/m] jam density
-tnk = round(link.FFT_mod / dt);                 % num of time-steps for free flow to reach head node
-tnw = round(3 * link.FFT_mod / dt);             % num of time-steps for shockwave to propagate to tail node
-t = 0:dt:(nt-1)*dt;                             % [s] time vector
+% round free flow times to multiples of dt and update link lengths accordingly (as in the original)
+link.FFT_mod = round(link.FFT / dt) * dt;
+link.FFT_mod(link.FFT_mod == 0) = dt;
+link.length_mod = link.FFT_mod .* link.length ./ link.FFT;
+N_jam = 4 * link.capacity .* link.FFT_mod;
+tnk = round(link.FFT_mod / dt);                 % steps a vehicle needs to the end of the link
+tnw = round(3 * link.FFT_mod / dt);             % steps a gap needs back to its start
 
-Nup = zeros(link.count + source.count + sink.count, nt);    % [veh] cumulative sum of upstream vehicles
-Ndn = zeros(link.count + source.count, nt);                 % [veh] cumulative sum of downstream vehicles
-Qin = Nup;                                                  % [veh/s] upstream flow
-Qout = Ndn;                                                 % [veh/s] downstream flow
-Qin_pathLinks = zeros(numTotalPathLinks, nt);               % [veh/s] upstream flow of paths % £££
-N_source = zeros(source.count, 1);                          % [veh] number of veh queueing at source at tn
+nL = link.count;
+nU = nL + source.count;                         % links, then origins
+capacity = [link.capacity; inf(source.count,1)];
+lagUp = [tnk; zeros(source.count,1)];
+tol = 1e-9;                                     % [veh] numerically zero
 
+% vehicles counted up to the START of each step (column tn+1: up to the end of step tn)
+Nup = zeros(nU + sink.count, nt+1);             % entered
+Ndn = zeros(nU, nt+1);                          % left
+Npl = zeros(N.numTotalPathLinks, nt+1);         % entered, for every path on every link of the path
+Nmv = zeros(N.numMovements, nt+1);              % entered, for every exit the vehicles will take
+first = ones(nU,1);                             % step in which the first vehicle in line entered
 
-%% Departure Rates
-
-source.departureRates = zeros(source.count,nt);
-for n = 1:source.count
-    i = source.nodes(n);
-    % sum path departure rates for each source
-    source.departureRates(n,:) = sum(pathDepartures(path.sourceNode == source.nodes(n), :), 1);
-end
-% set total departure rate from each source
-Qin(source.index,:) = source.departureRates;
-Qin_pathLinks(pathSourceLinkIdx,:) = pathDepartures;
-
-clearvars n i
+%% Departure rates
+Npl(N.pathSourceLinkIdx, 2:end) = cumsum(pathDepartures * dt, 2);
+isOrigin = N.movementFrom > nL;
+Nmv(isOrigin,:) = N.pathLinkToMovement(isOrigin,:) * Npl;
+Nup(source.index,:) = N.movementToUnit(source.index,:) * Nmv;
 
 %% COMPUTATION
+if verbose, fprintf('Simulating traffic flows'), end
+if progress
+    dispstat('', 'init')
+    dispstat(sprintf('\t0%% Complete'))
+end
+rows = (1:nL)';
+movements = N.movements; movementTo = N.movementTo; eta = N.eta; pathLinks = N.pathLinks; nextRows = N.nextRows;
+for tn = 1:nt
 
-fprintf('Simulating traffic flows')
-dispstat('', 'init')
-dispstat(sprintf('\t0%% Complete'))
-
-D_link = zeros(link.count,1);                       % demand = 0 in empty network (initial condition)
-D_source = zeros(source.count,1);                   % demand at source (initial)
-S_link = link.capacity;                             % supply = capacity (initial condition)
-
-capacity = [link.capacity; inf(source.count,1)];    % flow capacity (including virtual links)
-demand = [D_link; D_source];                        % demand (including virtual links)
-supply = [S_link; inf(source.count+sink.count,1)];  % supply: how much can enter (including virtual links)
-
-eps = 1e-9;                                         % machine precision tolerance
-
-%tic % timer
-for tn = 1:nt  % loop over all time steps
-    
     %% Link model
-     
-    % Link demand
-    tkappa = tn - tnk;                  % t - link.length/k index
-    ak = find(tkappa >= 1);
-    aktk = sub2ind(size(Nup), ak, tkappa(ak));
-    
-    demandCondition = (Nup(aktk) - Ndn(ak,tn) > eps);  % PDE solution
-    
-    D_link(:) = 0;
-    D_link(ak(demandCondition)) = link.capacity(ak(demandCondition));
-    D_link(ak(~demandCondition)) = Qin(aktk(~demandCondition));
-    
-    % Link supply
-    tomega = tn - tnw;                  % t - link.length/w index
-    aw = find(tomega >= 1);
-    awtw = sub2ind(size(Ndn), aw, tomega(aw));
-    
-    supplyCondition = (Nup(aw,tn) - Ndn(awtw) - N_jam(aw) < -eps);  % PDE solution
-    
-    S_link(:) = link.capacity;
-    S_link(aw(~supplyCondition)) = Qout(awtw(~supplyCondition));
-    
+    % vehicles that can be at the end of their link by the end of this step
+    ready = zeros(nU,1);
+    s = tn + 1 - lagUp;
+    k = find(s >= 1);
+    ready(k) = Nup(k + (s(k)-1) * size(Nup,1));
 
-    % Virtual link (source) demand
-    isQueue = N_source > eps;               
-    D_source(isQueue) = inf;                    % if queue present, demand = infinite
-    Q_source = Qin(source.index,tn);            % departure rate
-    D_source(~isQueue) = Q_source(~isQueue);    % if no queue, demand = departure rate
-    
-    
-    % Update demand and supply
-    demand(link.index) = D_link;
-    demand(source.index) = D_source;
-    supply(link.index) = S_link;
-    
-    
+    % vehicles a link can take in during this step: what fits by its end, at most capacity
+    left = zeros(nL,1);                         % left early enough for the gap to have reached the entrance
+    s = tn + 1 - tnw;
+    k = rows(s >= 1);
+    left(k) = Ndn(k + (s(k)-1) * nU);
+    room = min(link.capacity * dt, max(N_jam - Nup(rows,tn) + left, 0));
+    supply = [room / dt; inf(source.count + sink.count, 1)];            % [veh/s]
+
     %% Junction model
-    
-    for i = 1:node.count  % loop through all nodes (junctions)
-        nLin = numLinksIn(i);    %  number of incoming links (including the virtual links)
-        nLout = numLinksOut(i);  %  number of outgoing links (including the virtual links)
-        Lin = linksIn{i};
-        
-        gamma = cell(nLin,nLout);
-        alpha = zeros(nLin,nLout);
-        for ik = 1:nLin
-            Lik = Lin(ik);
-            qin = Qin(Lik,1:tn);
-            % logical indexing may be slowing calculation time since not the same size array
-            tau = find(qin(Nup(Lik,1:tn) <= Ndn(Lik,tn) ), 1, 'last');
-            if isempty(tau)
-            % set equal to 1 when there are no values of tau (i.e. before flow has reached end of link)
-                tau = 1;
-            end
-            
-            qi = Qin(Lik,tau);
-            for jk = 1:nLout
-                qijr = Qin_pathLinks(pathLinksIn{i}{ik,jk}, tau);
-                % this is because when qi=0 gamma should be 0/is this right?
-                if qi<=10^(-10)  % qi is numerically deemed zero, by default all alphas should be zero
-                    gamma{ik,jk}=0;
-                else
-                    gamma{ik,jk} = max(qijr ./ qi, 0);
-                    alpha(ik,jk) = sum(gamma{ik,jk});
+    for a = 1:nU                                % every link and origin at its downstream junction
+        x = Ndn(a,tn);                          % vehicles that have left so far
+        m = movements{a};                       % exits used by the paths on a
+        if ready(a) > x && ~isempty(m)
+            green = eta(a) * dt;                % its share of the step
+            c = first(a);
+            while x < ready(a)
+                while Nup(a,c+1) <= x, c = c + 1; end
+                % the next group in line: the vehicles that entered in step c, evenly mixed
+                group = Nup(a,c+1) - Nup(a,c);
+                toExit = Nmv(m,c+1) - Nmv(m,c);
+                toExit(toExit <= tol) = 0;
+                % junction rule of the original (line 165), for this group
+                rate = min([capacity(a); supply(movementTo(m)) ./ (toExit / group)]);
+                need = (Nup(a,c+1) - x) / rate;
+                if need <= green                % the whole group leaves
+                    x = Nup(a,c+1);
+                    green = green - need;
+                else                            % the step ends while it is leaving
+                    x = min(x + green * rate, Nup(a,c+1));
+                    break
                 end
             end
         end
-        
-        Lout = linksOut{i};  %  set of outgoing links (including the virtual links) of a given node i
-        eta = node.signalPriorities{i};
-        effectiveSupply = min([ capacity(Lin), supply(Lout,ones(nLin,1))' ./ alpha ],[], 2);
-        qout = min(demand(Lin), eta .* effectiveSupply);
-        
-        Qin(Lout,tn) = alpha' * qout;           % 	matrix multiplication
-        Qout(Lin,tn) = qout;
-        
-        % split flow back into individual paths
-        for ik = 1:nLin
-            for jk = 1:nLout
-                Qin_pathLinks(pathLinksOut{i}{ik,jk},tn) = gamma{ik,jk} * qout(ik);
-            end
+        Ndn(a,tn+1) = x;
+
+        % the vehicles up to the new count have left, each on its own path
+        r = pathLinks{a};
+        q = nextRows{a};                        % the same vehicles on the next link of their paths
+        if x > Ndn(a,tn)
+            c = first(a);
+            while Nup(a,c+1) < x, c = c + 1; end
+            first(a) = c;
+            f = (x - Nup(a,c)) / (Nup(a,c+1) - Nup(a,c));
+            Npl(q,tn+1) = max(Npl(r,c) + f * (Npl(r,c+1) - Npl(r,c)), Npl(q,tn));
+        else
+            Npl(q,tn+1) = Npl(q,tn);
         end
-        
     end
-    
-    
-    % update number of veh that have entered and exited each link
-    Nup(:,tn+1) = Nup(:,tn) + Qin(:,tn) * dt;
-    Ndn(:,tn+1) = Ndn(:,tn) + Qout(:,tn) * dt;
-    
-    % update length of queue at source
-    N_source = max(0, N_source + dt*(Qin(source.index,tn) - Qout(source.index,tn)));
-    % show percent complete
-    if mod(tn, 40) == 0
-        dispstat(sprintf('\t%6.0f%% Complete', tn/nt*100))
-    end
+
+    % vehicles that have entered every link and sink by the end of the step
+    onLinks = N.pathLinkToMovement * Npl(:,tn+1);
+    Nmv(~isOrigin,tn+1) = onLinks(~isOrigin);
+    Nup(rows,tn+1) = N.movementToUnit(rows,:) * Nmv(:,tn+1);
+    Nup(sink.index,tn+1) = N.pathLinkToSink * Npl(:,tn+1);
+
+    if progress && mod(tn, 40) == 0, dispstat(sprintf('\t%6.0f%% Complete', tn/nt*100)), end
 end
-
-dispstat(sprintf('\t%6.0f%% Complete', tn/nt*100))
-%timeElapsed = toc;
-%fprintf('\b\tTime elapsed: %6.2fs\n', timeElapsed)
-
-% remove values at Nt+1 for data uniformity
-Nup(:,nt+1) = [];
-Ndn(:,nt+1) = [];
-
-
-% clear temp variables
-clearvars i n r ak aktk aw awtw nLin nLout Lin Lout eta gamma alpha ik lik qin tau qi
-
+if progress, dispstat(sprintf('\t%6.0f%% Complete', 100)), elseif verbose, fprintf('\n'), end
 
 %% Path travel times
-
-fprintf('Computing path travel times\n')
-
-timeFunction = zeros(size(Ndn));
-FFT_mod = [link.FFT_mod; zeros(source.count,1)];
-% loop through all links, a (virtual links included)
-for a = 1:size(Ndn,1)
-    % convert free flow times to equivalent number of time-steps
-    fft = round(FFT_mod(a)/dt);
-    % loop through each time-step, m
-    for t_in = 1:nt
-        % find link travel time (in # of dt [+1])
-        [~,ltt] = min(abs(Ndn(a,t_in:nt) - Nup(a,t_in)));
-        if ltt <= fft  % if time of exit is < free flow time
-            timeFunction(a,t_in) = t_in + fft;  % travel time = free flow time
-        else
-            timeFunction(a,t_in) = t_in + ltt-1;  % travel time = travel time
-        end
+if verbose, fprintf('Computing path travel times\n'), end
+Npl = []; Nmv = [];                             % not needed any more
+tie = 1e-6;                                     % [veh] counts this close are equal
+reach = cell(nU,1);                             % count curve of the exit without its flat pieces
+for a = 1:nU
+    [value, index] = unique(Ndn(a,:), 'first');
+    reach{a} = {value(:), index(:) - 1};        % count, step boundary at which it is first reached
+end
+depart = 0:nt-1;
+X = repmat(depart, path.count, 1);              % time of every vehicle, in steps
+seen = true(path.count, nt);                    % its position is known from the simulation
+units = [path.sourceIndex(:), N.pathList];      % the origin and the links of every path
+len = path.linkCount(:) + 1;
+nRows = size(Nup,1);
+for p = 1:max(len)                              % the p-th unit of every path, all paths at once
+    act = find(len >= p);
+    [A, o] = sort(units(act,p));
+    act = act(o);
+    stop = [find(diff(A)); numel(A)];
+    start = [1; stop(1:end-1) + 1];
+    for g = 1:numel(start)                      % the paths whose p-th unit is a
+        r = act(start(g):stop(g));
+        a = A(start(g));
+        x = X(r,:);
+        c = min(floor(x), nt-1);
+        v = Nup(a + c*nRows) + (x - c) .* (Nup(a + (c+1)*nRows) - Nup(a + c*nRows));   % its place in line (3.13)
+        value = reach{a}{1};
+        bin = discretize(v - tie, [-inf; value; inf], 'IncludedEdge', 'right');
+        y = zeros(size(x));
+        k = bin > 1 & bin <= numel(value);
+        hi = bin(k); hi = hi(:);
+        vk = v(k); vk = vk(:);
+        y(k) = reach{a}{2}(hi) - 1 + min(max((vk - value(hi-1)) ./ (value(hi) - value(hi-1)), 0), 1);
+        y(bin > numel(value)) = nt;             % still on the link at the end
+        outside = x >= nt;
+        seen(r,:) = seen(r,:) & ~outside & bin <= numel(value);
+        y(outside) = 0;
+        X(r,:) = max(x + lagUp(a), y);
     end
+end
+delay = (X - depart) * dt;
+arrived = seen & X <= nt;
+
+%% OUTPUTS
+totalDepartures = sum(Nup(source.index,end));
+totalArrivals = sum(Nup(sink.index,end));
+if verbose, fprintf('Total departures = %0.1f\nTotal arrivals   = %0.1f\n\n', totalDepartures, totalArrivals), end
+if nargout > 1
+    link.Nup = Nup(link.index,1:nt);
+    link.Ndn = Ndn(link.index,1:nt);
+    link.Qin = diff(Nup(link.index,:),1,2) / dt;
+    link.Qout = diff(Ndn(link.index,:),1,2) / dt;
+    link.density = (link.Nup - link.Ndn) ./ link.length_mod(:, ones(1,nt));
+    link.jamDensity = N_jam ./ link.length_mod;
+    source.Nup = Nup(source.index,1:nt);
+    source.Ndn = Ndn(source.index,1:nt);
+    source.Qin = diff(Nup(source.index,:),1,2) / dt;
+    source.Qout = diff(Ndn(source.index,:),1,2) / dt;
+    sink.Nup = Nup(sink.index,1:nt);
+    sink.Qin = diff(Nup(sink.index,:),1,2) / dt;
+    out = struct('link', link, 'source', source, 'sink', sink, 'arrived', arrived, ...
+        'NupEnd', Nup(:,end), 'NdnEnd', Ndn(:,end), 'totalDepartures', totalDepartures, 'totalArrivals', totalArrivals);
+end
 end
 
 
-path.travelTime = zeros(path.count, nt);
-isIncompleteJourney = false;
-
-
-% loop over all paths
-for r = 1:path.count
-    % loop over all departure times
-    for tn = 1:nt
-        % initialise link entry time
-        t_in = tn;
-        % loop over all links (and virtual link) in path r
-        for a = [path.sourceIndex(r), pathList(r,1:path.linkCount(r))]
-            % find link exit time / following link entry time
-            t_in = timeFunction(a,t_in);
-            if t_in > nt
-                isIncompleteJourney = true;
-                break
-            end
-        end
-        % if vehicle never reaches destination within time horizon
-        if isIncompleteJourney
-            path.travelTime(r,tn:nt) = (t_in-tn)*dt;
-            isIncompleteJourney = false;  % reset condition
-            break
-        else
-            path.travelTime(r,tn) = (t_in - tn) * dt;
+function N = prepare(S)
+% Index tables of the network: a movement is an approach and one of its exits.
+N.link = S.link; N.source = S.source; N.sink = S.sink; N.path = S.path;
+N.pathList = S.pathList;
+N.pathSourceLinkIdx = S.pathSourceLinkIdx;
+N.numTotalPathLinks = S.numTotalPathLinks;
+nU = S.link.count + S.source.count;
+nAll = nU + S.sink.count;
+N.eta = zeros(nU,1);
+N.movements = cell(nU,1);
+N.pathLinks = cell(nU,1);
+N.nextPathLink = zeros(S.numTotalPathLinks,1);
+from = zeros(0,1); to = zeros(0,1); row = zeros(0,1); col = zeros(0,1);
+for i = 1:S.node.count
+    Lin = S.linksIn{i};
+    Lout = S.linksOut{i};
+    for ik = 1:S.numLinksIn(i)
+        a = Lin(ik);
+        N.eta(a) = S.node.signalPriorities{i}(ik);
+        for jk = 1:S.numLinksOut(i)
+            in = S.pathLinksIn{i}{ik,jk}(:);
+            if isempty(in), continue, end
+            from(end+1,1) = a; to(end+1,1) = Lout(jk); %#ok<AGROW>
+            row = [row; repmat(numel(from), numel(in), 1)]; col = [col; in]; %#ok<AGROW>
+            N.movements{a}(end+1,1) = numel(from);
+            N.pathLinks{a} = [N.pathLinks{a}; in];
+            N.nextPathLink(in) = S.pathLinksOut{i}{ik,jk}(:);
         end
     end
-end 
-
-clearvars a fft t_in llt isNonArrival r tn
-
-
-%% OUTPUTS
-
-link.Nup = Nup(link.index,:);
-link.Ndn = Ndn(link.index,:);
-link.Qin = Qin(link.index,:);
-link.Qout = Qout(link.index,:);
-
-source.Nup = Nup(source.index,:);
-source.Ndn = Ndn(source.index,:);
-source.Qin = Qin(source.index,:);
-source.Qout = Qout(source.index,:);
-
-sink.Nup = Nup(sink.index,:);
-sink.Qin = Qin(sink.index,:);
-
-% average density on each link
-link.density = (link.Nup - link.Ndn) ./ link.length_mod(:, ones(1,nt));
-
-
-%% Output parameter
-delay=path.travelTime;
-
-
-%% Debugging
-
-% check that total departures is equal~ to total arrivals
-totalDepartures = sum(Nup(source.index,end));
-totalArrivals = sum(Nup(sink.index,end));
-fprintf('Total departures = %0.1f\nTotal arrivals   = %0.1f\n\n', totalDepartures, totalArrivals)
-
-
-
-
-
+end
+N.nextRows = cell(nU,1);
+for a = 1:nU, N.nextRows{a} = N.nextPathLink(N.pathLinks{a}); end
+N.numMovements = numel(from);
+N.movementFrom = from;
+N.movementTo = to;
+N.pathLinkToMovement = sparse(row, col, 1, numel(from), S.numTotalPathLinks);
+N.movementToUnit = sparse(from, (1:numel(from))', 1, nAll, numel(from));
+last = numel(S.pathSourceLinkIdx);              % path links of the sinks are the last ones
+sinkRows = (S.numTotalPathLinks - last + 1 : S.numTotalPathLinks)';
+N.pathLinkToSink = sparse(S.path.sinkIndex(:) - nU, sinkRows, 1, S.sink.count, S.numTotalPathLinks);
+end
