@@ -9,7 +9,9 @@ same network files, inputs and outputs. What changed is how a time step is compu
 Equations (3.15)–(3.17) of the paper decide at every moment how much an origin or a link can send and how much a link
 can accept, and equations (3.19)–(3.20) carry the route shares of the vehicles from link to link. The
 equations are continuous in time. The original file evaluates them once, at the start of each time step, and uses the
-answer for the whole step. Three problems follow. The line numbers are those of the original file in the
+answer for the whole step. It does so exactly as the time-stepping scheme of the paper's Fig. 1 prescribes, so the
+problems below come from that scheme, not from a programming error. Three problems follow. The line numbers are those
+of the original file in the
 [Nguyen folder](https://github.com/DrKeHan/DTA/blob/4dcd7e7c5c26711f26a476d6044f452509e2740e/DUE%20Nguyen%20network/DYNAMIC_NETWORK_LOADING.m);
 they are one lower in the Sioux Falls, Anaheim and Chicago Sketch folders.
 
